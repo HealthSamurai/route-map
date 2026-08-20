@@ -6,14 +6,46 @@
 
 (defn is-glob? [k] (str/ends-with? (name k) "*"))
 
+(defn- scan-params [node]
+  (reduce-kv
+   (fn [acc k v]
+     (if (vector? k)
+       (conj acc [k v])
+       acc))
+   [] node))
+
+#?(:clj
+   (deftype NodeKey [obj]
+     Object
+     (hashCode [_] (System/identityHashCode obj))
+     (equals [_ other]
+       (and (instance? NodeKey other) (identical? obj (.-obj ^NodeKey other))))))
+
+;; scan-params is pure and route maps are immutable, so its result is cached per
+;; node. Keys are identities: hashing or comparing route maps structurally would
+;; cost more than the scan it replaces.
+(def ^:private params-cache
+  #?(:clj (java.util.concurrent.ConcurrentHashMap.)
+     :cljs (js/Map.)))
+
+(def ^:private cache-limit 10000)
+
 (defn- get-params [node]
   (when (map? node)
-    (reduce-kv
-     (fn [acc k v]
-       (if (vector? k)
-         (conj acc [k v])
-         acc))
-     [] node)))
+    #?(:clj
+       (let [^java.util.concurrent.ConcurrentHashMap c params-cache
+             k (NodeKey. node)]
+         (or (.get c k)
+             (let [v (scan-params node)]
+               (when (> (.size c) cache-limit) (.clear c))
+               (.put c k v)
+               v)))
+       :cljs
+       (or (.get params-cache node)
+           (let [v (scan-params node)]
+             (when (> (.-size params-cache) cache-limit) (.clear params-cache))
+             (.set params-cache node v)
+             v)))))
 
 (defn- get-param [node]
   (first (filter (fn [[k v]] (vector? k)) node)))
