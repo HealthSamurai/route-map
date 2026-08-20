@@ -2,7 +2,12 @@
   (:require [clojure.string :as str]))
 
 (defn pathify [path]
-  (filterv #(not (str/blank? %)) (str/split path #"/")))
+  (let [n (count path)]
+    (loop [i 0 acc (transient [])]
+      (if (>= i n)
+        (persistent! acc)
+        (let [j (or (str/index-of path "/" i) n)]
+          (recur (inc j) (if (> j i) (conj! acc (subs path i j)) acc)))))))
 
 (defn is-glob? [k] (str/ends-with? (name k) "*"))
 
@@ -57,14 +62,11 @@
 
 (defn match-fn-params [node x]
   (when (map? node)
-    (->> node
-         (filter (fn [[k v]] (fn-param? k)))
-         (reduce (fn  [acc [k v]]
-                   (if-let [params ((first k) x)]
-                     (conj acc [params v])
-                     acc))
-                 [])
-         first)))
+    (some (fn [[k v]]
+            (when (fn-param? k)
+              (when-let [params ((first k) x)]
+                [params v])))
+          node)))
 
 (defn regex?
   [x]
@@ -86,13 +88,10 @@
                           tpth
                           (conj tpth x)))
                 acc)
-          acc (if (keyword? x)
-                acc
-                (reduce (fn [acc [[k] branch]]
+          node-params (when-not (keyword? x) (get-params node))
+          acc (reduce (fn [acc [[k] branch]]
                           (if (fn? k)
-                            (if-let [[fparams branch] (match-fn-params node x)]
-                              (-match acc branch rpth (merge params fparams) parents (+ wgt 10) (conj tpth (first (keys fparams))))
-                              acc)
+                            acc
                             (if (is-glob? k)
                               (if (keyword? (last pth)) ;; false cljs :. case
                                 (-match acc branch [(last pth)] (assoc params k (into [] (butlast pth)))  (conj parents pnode) (inc wgt) (conj tpth k))
@@ -113,20 +112,31 @@
                                     acc))
                                 :else
                                 (-match acc branch rpth (assoc params k x) (conj parents pnode) (+ wgt 2) (conj tpth k)))))
-                          ) acc (get-params node)))]
+                          ) acc node-params)
+          acc (reduce (fn [acc [[k] branch]]
+                        (if-let [fparams (and (fn? k) (k x))]
+                          (reduced (-match acc branch rpth (merge params fparams) parents
+                                           (+ wgt 10) (conj tpth (first (keys fparams)))))
+                          acc))
+                      acc node-params)]
       acc)))
+
+(def ^:private method-keywords
+  {:get :GET :post :POST :put :PUT :delete :DELETE
+   :patch :PATCH :head :HEAD :options :OPTIONS :trace :TRACE})
 
 (defn match
   "path [:get \"/your/path\"] or just \"/your/path\""
   [path routes]
   (let [path (if (vector? path)
                (let [[meth url] path]
-                 (conj (pathify url) (-> meth name str/upper-case keyword)))
-               (pathify path))
-        result (-match  [] routes path {} [] 0 [])]
-    (->> result
-         (sort-by :w)
-         last)))
+                 (conj (pathify url)
+                       (or (method-keywords meth)
+                           (-> meth name str/upper-case keyword))))
+               (pathify path))]
+    (reduce (fn [best m] (if (or (nil? best) (>= (:w m) (:w best))) m best))
+            nil
+            (-match [] routes path {} [] 0 []))))
 
 (defn wrap-route-map [h routes]
   "search appropriate route in routes
